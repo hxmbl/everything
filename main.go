@@ -60,26 +60,31 @@ func main() {
 	jsonNeedComma := false
 	if jsonArray {
 		if _, err := writer.Write([]byte("[\n")); err != nil {
-			fmt.Fprintln(os.Stderr, "error writing json array start:", err)
+			fmt.Fprintln(os.Stderr, "error writing output:", err)
+			if cleanupErr := cleanup(); cleanupErr != nil {
+				fmt.Fprintln(os.Stderr, "error writing output:", cleanupErr)
+			}
 			os.Exit(1)
 		}
 	}
-	jsonSeparator := func() {
+	jsonSeparator := func() error {
 		if jsonArray {
 			if jsonNeedComma {
 				if _, err := writer.Write([]byte(",\n")); err != nil {
-					fmt.Fprintln(os.Stderr, "error writing json separator:", err)
+					return err
 				}
 			}
 			jsonNeedComma = true
 		}
+		return nil
 	}
-	jsonClose := func() {
+	jsonClose := func() error {
 		if jsonArray {
 			if _, err := writer.Write([]byte("\n]\n")); err != nil {
-				fmt.Fprintln(os.Stderr, "error writing json array end:", err)
+				return err
 			}
 		}
+		return nil
 	}
 
 	walkDirs := cfg.InputDirs
@@ -129,8 +134,10 @@ func main() {
 		})
 
 		if err != nil {
-			jsonClose()
-			fmt.Fprintln(os.Stderr, "error: traversal failed:", err)
+			fmt.Fprintln(os.Stderr, "error:", err)
+			if closeErr := jsonClose(); closeErr != nil {
+				fmt.Fprintln(os.Stderr, "error writing output:", closeErr)
+			}
 			if cleanupErr := cleanup(); cleanupErr != nil {
 				fmt.Fprintln(os.Stderr, "error writing output:", cleanupErr)
 			}
@@ -138,7 +145,13 @@ func main() {
 		}
 	}
 
-	jsonClose()
+	if err := jsonClose(); err != nil {
+		fmt.Fprintln(os.Stderr, "error writing output:", err)
+		if cleanupErr := cleanup(); cleanupErr != nil {
+			fmt.Fprintln(os.Stderr, "error writing output:", cleanupErr)
+		}
+		os.Exit(1)
+	}
 
 	if err := cleanup(); err != nil {
 		fmt.Fprintln(os.Stderr, "error writing output:", err)

@@ -72,9 +72,21 @@ func GetFileInfo(path string, d os.DirEntry, cfg *config.Config) (os.FileInfo, e
 	return info, nil
 }
 
+// outputName returns a human-readable name for the configured output destination.
+func outputName(cfg *config.Config) string {
+	if cfg.OutputPath == "" {
+		return "stdout"
+	}
+	return cfg.OutputPath
+}
+
+func writeOutputError(cfg *config.Config, err error) error {
+	return fmt.Errorf("writing output %s: %w", outputName(cfg), err)
+}
+
 // ProcessFile handles the actual file reading and writing based on configuration.
 // It manages JSON output, syntax highlighting, and error handling.
-func ProcessFile(path string, info os.FileInfo, writer io.Writer, cfg *config.Config, jsonArray bool, jsonSeparator func(), jsonClose func()) error {
+func ProcessFile(path string, info os.FileInfo, writer io.Writer, cfg *config.Config, jsonArray bool, jsonSeparator func() error, jsonClose func() error) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
@@ -106,48 +118,60 @@ func ProcessFile(path string, info os.FileInfo, writer io.Writer, cfg *config.Co
 	useHighlight := cfg.Color && info.Size() <= highlightLimit
 
 	if cfg.JSON {
-		jsonSeparator()
+		if err := jsonSeparator(); err != nil {
+			PeekPool.Put(peekp)
+			return writeOutputError(cfg, err)
+		}
 		if jsonArray {
 			if err := writeJSONRecord(writer, path, peek, f); err != nil {
-				cfg.RecordSkip(fmt.Sprintf("  json error: %s: %v", path, err))
+				PeekPool.Put(peekp)
+				return writeOutputError(cfg, err)
 			}
 		} else {
 			if err := writeJSONLine(writer, path, peek, f); err != nil {
-				cfg.RecordSkip(fmt.Sprintf("  json error: %s: %v", path, err))
+				PeekPool.Put(peekp)
+				return writeOutputError(cfg, err)
 			}
 		}
 	} else {
 		if _, err := fmt.Fprintf(writer, "==== FILE: %s ====\n", path); err != nil {
-			cfg.RecordSkip(fmt.Sprintf("  write error: %s: %v", path, err))
+			PeekPool.Put(peekp)
+			return writeOutputError(cfg, err)
 		}
 		if useHighlight {
 			data, err := readWholeFile(peek, f)
 			if err != nil {
 				cfg.RecordSkip(fmt.Sprintf("  read error: %s: %v", path, err))
 				if _, writeErr := writer.Write(peek); writeErr != nil {
-					cfg.RecordSkip(fmt.Sprintf("  write error: %s: %v", path, writeErr))
+					PeekPool.Put(peekp)
+					return writeOutputError(cfg, writeErr)
 				}
 				if copyErr := copyRest(writer, f); copyErr != nil {
-					cfg.RecordSkip(fmt.Sprintf("  read error: %s: %v", path, copyErr))
+					PeekPool.Put(peekp)
+					return writeOutputError(cfg, copyErr)
 				}
 			} else {
 				if err := emitHighlighted(writer, path, data, cfg.Theme); err != nil {
 					cfg.RecordSkip(fmt.Sprintf("  highlight error: %s: %v", path, err))
 					if _, writeErr := writer.Write(data); writeErr != nil {
-						cfg.RecordSkip(fmt.Sprintf("  write error: %s: %v", path, writeErr))
+						PeekPool.Put(peekp)
+						return writeOutputError(cfg, writeErr)
 					}
 				}
 			}
 		} else {
 			if _, err := writer.Write(peek); err != nil {
-				cfg.RecordSkip(fmt.Sprintf("  write error: %s: %v", path, err))
+				PeekPool.Put(peekp)
+				return writeOutputError(cfg, err)
 			}
 			if err := copyRest(writer, f); err != nil {
-				cfg.RecordSkip(fmt.Sprintf("  read error: %s: %v", path, err))
+				PeekPool.Put(peekp)
+				return writeOutputError(cfg, err)
 			}
 		}
 		if _, err := writer.Write([]byte("\n\n")); err != nil {
-			cfg.RecordSkip(fmt.Sprintf("  write error: %s: %v", path, err))
+			PeekPool.Put(peekp)
+			return writeOutputError(cfg, err)
 		}
 	}
 	PeekPool.Put(peekp)
