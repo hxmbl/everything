@@ -54,7 +54,12 @@ func (e *jsonEscaper) emitRaw(p []byte) {
 		return
 	}
 	if e.buf == nil {
-		e.buf = (*LineBufPool.Get().(*[]byte))[:0]
+		bp := LineBufPool.Get().(*[]byte)
+		buf := *bp
+		if cap(buf) == 0 {
+			buf = make([]byte, 64*1024)
+		}
+		e.buf = buf[:0]
 	}
 	if len(p) > cap(e.buf) {
 		e.flush()
@@ -78,7 +83,9 @@ func (e *jsonEscaper) flush() {
 	if e.err == nil && len(e.buf) > 0 {
 		_, e.err = e.dst.Write(e.buf)
 	}
-	e.buf = e.buf[:0]
+	if e.buf != nil {
+		e.buf = e.buf[:0]
+	}
 }
 
 func (e *jsonEscaper) Write(p []byte) (int, error) {
@@ -185,7 +192,8 @@ func (e *jsonEscaper) Close() error {
 	}
 	e.flush()
 	if e.buf != nil {
-		LineBufPool.Put(&e.buf)
+		bp := e.buf[:cap(e.buf)]
+		LineBufPool.Put(&bp)
 		e.buf = nil
 	}
 	return e.err
@@ -230,7 +238,12 @@ func writeJSONRecord(w io.Writer, path string, head []byte, rest io.Reader) erro
 		return err
 	}
 	bufp := LineBufPool.Get().(*[]byte)
-	if _, err := io.CopyBuffer(e, rest, *bufp); err != nil {
+	buf := (*bufp)[:cap(*bufp)]
+	if cap(buf) == 0 {
+		buf = make([]byte, 64*1024)
+		*bufp = buf
+	}
+	if _, err := io.CopyBuffer(e, rest, buf); err != nil {
 		LineBufPool.Put(bufp)
 		return err
 	}

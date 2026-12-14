@@ -4,6 +4,7 @@ package output
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -147,8 +148,11 @@ func ProcessFile(path string, info os.FileInfo, writer io.Writer, cfg *config.Co
 					return writeOutputError(cfg, writeErr)
 				}
 				if copyErr := copyRest(writer, f); copyErr != nil {
-					PeekPool.Put(peekp)
-					return writeOutputError(cfg, copyErr)
+					if isOutputWriteError(copyErr) {
+						PeekPool.Put(peekp)
+						return writeOutputError(cfg, copyErr)
+					}
+					cfg.RecordSkip(fmt.Sprintf("  read error: %s: %v", path, copyErr))
 				}
 			} else {
 				if err := emitHighlighted(writer, path, data, cfg.Theme); err != nil {
@@ -165,8 +169,11 @@ func ProcessFile(path string, info os.FileInfo, writer io.Writer, cfg *config.Co
 				return writeOutputError(cfg, err)
 			}
 			if err := copyRest(writer, f); err != nil {
-				PeekPool.Put(peekp)
-				return writeOutputError(cfg, err)
+				if isOutputWriteError(err) {
+					PeekPool.Put(peekp)
+					return writeOutputError(cfg, err)
+				}
+				cfg.RecordSkip(fmt.Sprintf("  read error: %s: %v", path, err))
 			}
 		}
 		if _, err := writer.Write([]byte("\n\n")); err != nil {
@@ -249,13 +256,49 @@ func SetupOutput(cfg *config.Config) (io.Writer, func() error) {
 // HELPERS
 //
 
+type outputWriteError struct {
+	err error
+}
+
+func (e *outputWriteError) Error() string { return e.err.Error() }
+func (e *outputWriteError) Unwrap() error { return e.err }
+
+func isOutputWriteError(err error) bool {
+	var we *outputWriteError
+	return errors.As(err, &we)
+}
+
 // copyRest copies the remaining content from reader to writer using a pooled buffer.
-// Returns any error that occurs during the copy operation.
+// It distinguishes source read failures from output write failures so callers can
+// preserve skip-and-continue behavior for reads and fail on writes.
 func copyRest(w io.Writer, r io.Reader) error {
 	bufp := LineBufPool.Get().(*[]byte)
-	_, err := io.CopyBuffer(w, r, *bufp)
-	LineBufPool.Put(bufp)
-	return err
+	buf := (*bufp)[:cap(*bufp)]
+	for {
+		nr, er := r.Read(buf)
+		if nr > 0 {
+			nw, ew := w.Write(buf[:nr])
+			if ew != nil {
+				LineBufPool.Put(bufp)
+				return &outputWriteError{err: ew}
+			}
+			if nw != nr {
+				LineBufPool.Put(bufp)
+				return &outputWriteError{err: io.ErrShortWrite}
+			}
+		}
+		if er != nil {
+			LineBufPool.Put(bufp)
+			if er == io.EOF {
+				return nil
+			}
+			return er
+		}
+		if nr == 0 {
+			LineBufPool.Put(bufp)
+			return io.ErrNoProgress
+		}
+	}
 }
 
 // readWholeFile reads the entire file content, combining the already-read head with the rest.
