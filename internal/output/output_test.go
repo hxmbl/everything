@@ -61,7 +61,6 @@ func TestReadWholeFile(t *testing.T) {
 	}
 }
 
-
 func TestProcessFileWriteError(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "hello.txt")

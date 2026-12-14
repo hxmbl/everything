@@ -11,11 +11,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -40,8 +38,7 @@ func TestMain(m *testing.M) {
 				fmt.Fprintln(os.Stderr, "bad rlimit:", err)
 				os.Exit(2)
 			}
-			signal.Ignore(syscall.SIGXFSZ)
-			if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: n, Max: n}); err != nil {
+			if err := applyFileSizeLimit(n); err != nil {
 				fmt.Fprintln(os.Stderr, "setrlimit:", err)
 				os.Exit(2)
 			}
@@ -460,6 +457,9 @@ func truncate(s string, n int) string {
 }
 
 func TestWriteFailureExitsNonZero(t *testing.T) {
+	if !fileSizeLimitSupported() {
+		t.Skip("file size limit not supported on this platform")
+	}
 	dir := t.TempDir()
 	// Large enough to overflow the buffered output writer so the write reaches
 	// the OS and hits the file size limit.
