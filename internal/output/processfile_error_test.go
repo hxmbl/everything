@@ -2,9 +2,9 @@ package output
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
-	"fmt"
-	"net"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,49 +48,20 @@ func TestCopyRestDistinguishesReadAndWriteErrors(t *testing.T) {
 	}
 }
 
+type fakeInfo struct {
+	name string
+	size int64
+	mode fs.FileMode
+}
+
+func (fi fakeInfo) Name() string       { return fi.name }
+func (fi fakeInfo) Size() int64        { return fi.size }
+func (fi fakeInfo) Mode() fs.FileMode  { return fi.mode }
+func (fi fakeInfo) ModTime() time.Time { return time.Time{} }
+func (fi fakeInfo) IsDir() bool        { return false }
+func (fi fakeInfo) Sys() any           { return nil }
+
 func TestProcessFileMidCopyReadErrorDoesNotStopLaterFiles(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		buf := make([]byte, 8292) // 8192-byte peek + 100 bytes, then reset
-		for i := range buf {
-			buf[i] = 'a'
-		}
-		_, _ = conn.Write(buf)
-		time.Sleep(200 * time.Millisecond)
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.SetLinger(0)
-		}
-		_ = conn.Close()
-	}()
-
-	conn, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	// Wait for the server to send and for the data to arrive before duping.
-	time.Sleep(200 * time.Millisecond)
-	f, err := conn.(*net.TCPConn).File()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	socketPath := fmt.Sprintf("/dev/fd/%d", f.Fd())
-	if _, err := os.Stat(socketPath); err != nil {
-		t.Skipf("/dev/fd not available: %v", err)
-	}
-
 	dir := t.TempDir()
 	goodPath := filepath.Join(dir, "good.txt")
 	if err := os.WriteFile(goodPath, []byte("after\n"), 0o644); err != nil {
@@ -104,14 +75,10 @@ func TestProcessFileMidCopyReadErrorDoesNotStopLaterFiles(t *testing.T) {
 	var out bytes.Buffer
 	cfg := &config.Config{OutputPath: filepath.Join(dir, "out.txt"), OmittedDisclaimer: true}
 
-	// The bad "file" is the socket fd path. ProcessFile reads the 8192-byte
-	// peek, writes the header + peek, then copyRest gets 100 bytes followed by
-	// a connection-reset read error.
-	badInfo, err := os.Stat(socketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ProcessFile(socketPath, badInfo, &out, cfg, false, func() error { return nil }, func() error { return nil }); err != nil {
+	// 8192-byte peek + 100 bytes, then a source read error mid-copy.
+	badData := bytes.Repeat([]byte("a"), 8292)
+	bad := &errReader{data: badData, err: errors.New("disk read failed")}
+	if err := processOpenedFile("bad.txt", fakeInfo{name: "bad.txt", size: int64(len(badData))}, bad, &out, cfg, false, func() error { return nil }, func() error { return nil }); err != nil {
 		t.Fatalf("mid-copy source read error should be skipped, got: %v", err)
 	}
 	if cfg.SkippedTotal == 0 {
@@ -129,5 +96,50 @@ func TestProcessFileMidCopyReadErrorDoesNotStopLaterFiles(t *testing.T) {
 	if !strings.Contains(got, "after\n") {
 		t.Fatalf("output missing later file content: %q", got)
 	}
-	<-done
+}
+
+func TestProcessFileMidCopyReadErrorJSONLContinues(t *testing.T) {
+	dir := t.TempDir()
+	goodPath := filepath.Join(dir, "good.txt")
+	if err := os.WriteFile(goodPath, []byte("after\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	goodInfo, err := os.Stat(goodPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	cfg := &config.Config{OutputPath: filepath.Join(dir, "out.jsonl"), JSON: true, JSONL: true, OmittedDisclaimer: true}
+
+	badData := bytes.Repeat([]byte("b"), 8292)
+	bad := &errReader{data: badData, err: errors.New("disk read failed")}
+	if err := processOpenedFile("bad.txt", fakeInfo{name: "bad.txt", size: int64(len(badData))}, bad, &out, cfg, false, func() error { return nil }, func() error { return nil }); err != nil {
+		t.Fatalf("mid-copy source read error should be skipped in JSONL, got: %v", err)
+	}
+	if cfg.SkippedTotal == 0 {
+		t.Fatalf("expected a recorded skip for the source read error")
+	}
+	if err := ProcessFile(goodPath, goodInfo, &out, cfg, false, func() error { return nil }, func() error { return nil }); err != nil {
+		t.Fatalf("later file should still be processed, got: %v", err)
+	}
+
+	// The output must remain well-formed JSONL and contain the later file.
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	var sawGood bool
+	for i, line := range lines {
+		var rec map[string]string
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("line %d is not valid JSON: %v\nline: %s", i, err, line)
+		}
+		if rec["path"] == goodPath {
+			sawGood = true
+			if rec["content"] != "after\n" {
+				t.Fatalf("good file content = %q, want %q", rec["content"], "after\n")
+			}
+		}
+	}
+	if !sawGood {
+		t.Fatalf("later good file record not found in output: %s", out.String())
+	}
 }

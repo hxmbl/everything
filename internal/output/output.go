@@ -94,6 +94,11 @@ func ProcessFile(path string, info os.FileInfo, writer io.Writer, cfg *config.Co
 	}
 	defer f.Close()
 
+	return processOpenedFile(path, info, f, writer, cfg, jsonArray, jsonSeparator, jsonClose)
+}
+
+func processOpenedFile(path string, info os.FileInfo, f io.Reader, writer io.Writer, cfg *config.Config, jsonArray bool, jsonSeparator func() error, jsonClose func() error) error {
+
 	peekp := PeekPool.Get().(*[]byte)
 	peek := *peekp
 	n, err := io.ReadFull(f, peek)
@@ -123,16 +128,18 @@ func ProcessFile(path string, info os.FileInfo, writer io.Writer, cfg *config.Co
 			PeekPool.Put(peekp)
 			return writeOutputError(cfg, err)
 		}
+		var err error
 		if jsonArray {
-			if err := writeJSONRecord(writer, path, peek, f); err != nil {
-				PeekPool.Put(peekp)
-				return writeOutputError(cfg, err)
-			}
+			err = writeJSONRecord(writer, path, peek, f)
 		} else {
-			if err := writeJSONLine(writer, path, peek, f); err != nil {
+			err = writeJSONLine(writer, path, peek, f)
+		}
+		if err != nil {
+			if isOutputWriteError(err) {
 				PeekPool.Put(peekp)
 				return writeOutputError(cfg, err)
 			}
+			cfg.RecordSkip(fmt.Sprintf("  read error: %s: %v", path, err))
 		}
 	} else {
 		if _, err := fmt.Fprintf(writer, "==== FILE: %s ====\n", path); err != nil {
@@ -303,7 +310,7 @@ func copyRest(w io.Writer, r io.Reader) error {
 
 // readWholeFile reads the entire file content, combining the already-read head with the rest.
 // Returns the combined data and any error that occurred while reading the rest.
-func readWholeFile(head []byte, f *os.File) ([]byte, error) {
+func readWholeFile(head []byte, f io.Reader) ([]byte, error) {
 	rest, err := io.ReadAll(f)
 	if err != nil && len(rest) == 0 {
 		out := make([]byte, len(head))
