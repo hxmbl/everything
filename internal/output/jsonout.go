@@ -54,7 +54,12 @@ func (e *jsonEscaper) emitRaw(p []byte) {
 		return
 	}
 	if e.buf == nil {
-		e.buf = (*LineBufPool.Get().(*[]byte))[:0]
+		bp := LineBufPool.Get().(*[]byte)
+		buf := *bp
+		if cap(buf) == 0 {
+			buf = make([]byte, 64*1024)
+		}
+		e.buf = buf[:0]
 	}
 	if len(p) > cap(e.buf) {
 		e.flush()
@@ -78,7 +83,9 @@ func (e *jsonEscaper) flush() {
 	if e.err == nil && len(e.buf) > 0 {
 		_, e.err = e.dst.Write(e.buf)
 	}
-	e.buf = e.buf[:0]
+	if e.buf != nil {
+		e.buf = e.buf[:0]
+	}
 }
 
 func (e *jsonEscaper) Write(p []byte) (int, error) {
@@ -185,7 +192,8 @@ func (e *jsonEscaper) Close() error {
 	}
 	e.flush()
 	if e.buf != nil {
-		LineBufPool.Put(&e.buf)
+		bp := e.buf[:cap(e.buf)]
+		LineBufPool.Put(&bp)
 		e.buf = nil
 	}
 	return e.err
@@ -203,10 +211,20 @@ func writeJSONString(w io.Writer, s []byte) {
 // It returns an error if writing fails.
 func writeJSONLine(w io.Writer, path string, head []byte, rest io.Reader) error {
 	if err := writeJSONRecord(w, path, head, rest); err != nil {
+		if isOutputWriteError(err) {
+			return err
+		}
+		// Source read error: the record was closed to keep JSON well-formed, but
+		// the trailing newline still needs to be written.
+		if _, werr := w.Write([]byte("\n")); werr != nil {
+			return &outputWriteError{err: werr}
+		}
 		return err
 	}
-	_, err := w.Write([]byte("\n"))
-	return err
+	if _, err := w.Write([]byte("\n")); err != nil {
+		return &outputWriteError{err: err}
+	}
+	return nil
 }
 
 // writeJSONRecord writes a JSON record with path and content fields.
@@ -217,27 +235,46 @@ func writeJSONRecord(w io.Writer, path string, head []byte, rest io.Reader) erro
 		return err
 	}
 	if _, err := w.Write([]byte(`{"path":`)); err != nil {
-		return err
+		return &outputWriteError{err: err}
 	}
 	if _, err := w.Write(pb); err != nil {
-		return err
+		return &outputWriteError{err: err}
 	}
 	if _, err := w.Write([]byte(`,"content":"`)); err != nil {
-		return err
+		return &outputWriteError{err: err}
 	}
 	e := &jsonEscaper{dst: w}
 	if _, err := e.Write(head); err != nil {
-		return err
+		return &outputWriteError{err: err}
 	}
 	bufp := LineBufPool.Get().(*[]byte)
-	if _, err := io.CopyBuffer(e, rest, *bufp); err != nil {
-		LineBufPool.Put(bufp)
-		return err
+	buf := (*bufp)[:cap(*bufp)]
+	if cap(buf) == 0 {
+		buf = make([]byte, 64*1024)
+		*bufp = buf
 	}
+	_, copyErr := io.CopyBuffer(e, rest, buf)
 	LineBufPool.Put(bufp)
-	if err := e.Close(); err != nil {
-		return err
+	if copyErr != nil {
+		// If the escaper hit a write error, report it as an output failure.
+		if e.err != nil {
+			return &outputWriteError{err: e.err}
+		}
+		// Source read error: close the record so JSON stays well-formed, then
+		// report the read error to the caller.
+		if err := e.Close(); err != nil {
+			return &outputWriteError{err: err}
+		}
+		if _, err := w.Write([]byte("\"}")); err != nil {
+			return &outputWriteError{err: err}
+		}
+		return copyErr
 	}
-	_, err = w.Write([]byte("\"}"))
-	return err
+	if err := e.Close(); err != nil {
+		return &outputWriteError{err: err}
+	}
+	if _, err := w.Write([]byte("\"}")); err != nil {
+		return &outputWriteError{err: err}
+	}
+	return nil
 }

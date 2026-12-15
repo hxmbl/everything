@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -20,6 +21,10 @@ import (
 // arguments it was given instead of running the test suite.
 const everythingRunMainEnv = "EVERYTHING_TEST_RUN_MAIN"
 
+// everythingRlimitFsizeEnv sets a small file-size limit in the re-executed
+// child so writes fail with EFBIG instead of filling disk.
+const everythingRlimitFsizeEnv = "EVERYTHING_TEST_RLIMIT_FSIZE"
+
 // TestMain exists only so tests can drive main() end-to-end: main() reads
 // os.Args and calls os.Exit on every error path, so it cannot be exercised
 // in-process. The gate has to live here, not in an individual test, so that a
@@ -27,6 +32,17 @@ const everythingRunMainEnv = "EVERYTHING_TEST_RUN_MAIN"
 // streams.
 func TestMain(m *testing.M) {
 	if os.Getenv(everythingRunMainEnv) == "1" {
+		if lim := os.Getenv(everythingRlimitFsizeEnv); lim != "" {
+			n, err := strconv.ParseUint(lim, 10, 64)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "bad rlimit:", err)
+				os.Exit(2)
+			}
+			if err := applyFileSizeLimit(n); err != nil {
+				fmt.Fprintln(os.Stderr, "setrlimit:", err)
+				os.Exit(2)
+			}
+		}
 		main()
 		os.Exit(0)
 	}
@@ -438,4 +454,48 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + fmt.Sprintf("... [%d more bytes]", len(s)-n)
+}
+
+func TestWriteFailureExitsNonZero(t *testing.T) {
+	if !fileSizeLimitSupported() {
+		t.Skip("file size limit not supported on this platform")
+	}
+	dir := t.TempDir()
+	// Large enough to overflow the buffered output writer so the write reaches
+	// the OS and hits the file size limit.
+	big := strings.Repeat("a", 300*1024)
+	if err := os.WriteFile(filepath.Join(dir, "big.txt"), []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "out.txt")
+
+	cmd := exec.Command(os.Args[0], "--output", outPath, dir)
+	cmd.Env = append(os.Environ(), everythingRunMainEnv+"=1", everythingRlimitFsizeEnv+"=4096")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	if err == nil {
+		t.Fatalf("expected non-zero exit, got success\nstdout: %s\nstderr: %s", stdout.String(), stderr.String())
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("running main: %v", err)
+	}
+	if exitErr.ExitCode() == 0 {
+		t.Fatalf("expected non-zero exit code")
+	}
+	stderrStr := stderr.String()
+	if !strings.Contains(stderrStr, outPath) {
+		t.Fatalf("stderr should include output path %q, got: %s", outPath, stderrStr)
+	}
+	if !strings.Contains(strings.ToLower(stderrStr), "error") {
+		t.Fatalf("stderr should report an error, got: %s", stderrStr)
+	}
+	// The original write error must be reported; a later close/flush error must
+	// not replace it.
+	if !strings.Contains(stderrStr, "writing output") {
+		t.Fatalf("stderr should report the write failure, got: %s", stderrStr)
+	}
 }
